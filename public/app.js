@@ -74,7 +74,7 @@ function card(j) {
     .map((s) => `<span>${esc(s.trim())}</span>`)
     .join("")}</div>
  ${j.missing ? `<p>Matched · ${esc(j.found.join(", ") || "None")}<br>Missing · ${esc(j.missing.join(", ") || "None")}</p>` : ""}
- <div class="row bottom"><b>${esc(j.pay)}</b>${applied ? btn("tab", "View application", "Applications") : btn("apply", "Apply locally →", j.id, "primary")}</div></article>`;
+ <div class="row bottom"><b>${esc(j.pay)}</b>${applied ? btn("tab", "View application", "Applications") : btn("apply", "Apply now →", j.id, "primary")}</div></article>`;
 }
 function results() {
   const q = search.trim().toLowerCase();
@@ -112,7 +112,7 @@ function render() {
     return;
   }
   if (tab === "Résumé match") {
-    main.innerHTML = `<h1>Résumé match</h1><article><p>Upload a text-based PDF or TXT, or paste your résumé. Text stays on this device and is discarded on reload.</p><input type="file" id="file" accept=".pdf,.txt"><textarea id="resume" placeholder="Paste résumé text here…">${esc(resume)}</textarea><div class="row">${btn("sample", "Use sample")}${btn("match", "Compare roles →", "", "primary")}</div><p>75% listed skill coverage + 25% TF-IDF cosine similarity. A study aid, not an employer’s ATS score.</p></article><div class="grid" id="ranks">${matches.map(card).join("")}</div>`;
+    main.innerHTML = `<h1>Résumé match</h1><article><p>Upload a text-based PDF or TXT, or paste your résumé. Matching text clears on reload. Submitted applications are saved locally.</p><input type="file" id="file" accept=".pdf,.txt"><textarea id="resume" placeholder="Paste résumé text here…">${esc(resume)}</textarea><div class="row">${btn("sample", "Use sample")}${btn("match", "Compare roles →", "", "primary")}</div><p>75% listed skill coverage + 25% TF-IDF cosine similarity. A study aid, not an employer’s ATS score.</p></article><div class="grid" id="ranks">${matches.map(card).join("")}</div>`;
     $("#resume").oninput = (e) => {
       resume = e.target.value;
       matches = [];
@@ -122,24 +122,7 @@ function render() {
       try {
         const f = e.target.files[0];
         if (!f) return;
-        if (f.size > 5000000) throw Error("Choose a file below 5 MB.");
-        let text = "";
-        if (f.name.toLowerCase().endsWith(".pdf")) {
-          const pdf = await import("/pdf.mjs");
-          pdf.GlobalWorkerOptions.workerSrc = "/pdf.worker.mjs";
-          const doc = await pdf.getDocument({
-            data: await f.arrayBuffer(),
-            isEvalSupported: false,
-          }).promise;
-          for (let n = 1; n <= Math.min(10, doc.numPages); n++)
-            text +=
-              (await (await doc.getPage(n)).getTextContent()).items
-                .map((i) => i.str)
-                .join(" ") + "\n";
-          await doc.destroy();
-        } else text = await f.text();
-        if (!text.trim())
-          throw Error("No selectable text. Paste your résumé instead.");
+        const text = await readResume(f);
         resume = text;
         matches = [];
         render();
@@ -161,7 +144,7 @@ function render() {
     (rows
       .map(
         (a) =>
-          `<article><div class="row"><small>${esc(a.name)} · ${esc(job(a.job).company)}</small><b>${a.status}</b></div><h2>${esc(job(a.job).title)}</h2><p>${a.interview ? a.interview.replace("T", " · ") + " IST" : ""}</p><p>${esc(a.note)}</p><div class="row">${staff ? btn("stage", "Update stage / schedule", a.id, "primary") : btn("note", "Add or edit note", a.id)}${!staff && a.status !== "Withdrawn" ? btn("withdraw", "Withdraw", a.id) : ""}</div></article>`,
+          `<article><div class="row"><small>${esc(a.name)} · ${esc(job(a.job).company)}</small><b>${a.status}</b></div><h2>${esc(job(a.job).title)}</h2><p>${a.interview ? a.interview.replace("T", " · ") + " IST" : ""}</p><p>${esc(a.note)}</p><div class="row">${a.complete ? btn("view", "View submission", a.id) : ""}${staff ? btn("stage", "Update stage / schedule", a.id, "primary") : btn("note", "Add or edit note", a.id)}${!staff && a.status !== "Withdrawn" ? btn("withdraw", "Withdraw", a.id) : ""}</div></article>`,
       )
       .join("") ||
       "<article>No entries yet. Apply locally to a job, then open Recruiter to schedule an interview.</article>");
@@ -210,13 +193,12 @@ document.onclick = async (e) => {
       render();
       $("#ranks").scrollIntoView();
     }
-    if (a === "apply")
-      form(
-        "Apply · " + esc(job(id).title),
-        a,
-        id,
-        '<label>Demo candidate name<input required name="name" maxlength="60"></label><p>This application stays in the local simulator.</p>',
-      );
+    if (a === "apply") application(job(id));
+    if (a === "view") {
+      const packet = await api({ action: "view", id });
+      modal.innerHTML = btn("close", "Close") + detail(job(item.job), packet);
+      modal.showModal();
+    }
     if (a === "post")
       form(
         "New demo role",
@@ -227,7 +209,8 @@ document.onclick = async (e) => {
             (k) =>
               `<label>${k === "skills" ? "Skills, separated by commas" : k}<input required name="${k}"></label>`,
           )
-          .join(""),
+          .join("") +
+          '<label>Screening questions · one per line (1–8)<textarea name="questions" required maxlength="1800"></textarea></label>',
       );
     if (a === "stage")
       form(
@@ -253,3 +236,102 @@ document.onclick = async (e) => {
 };
 state = await api();
 render();
+
+async function readResume(f) {
+  if (!/\.(pdf|txt)$/i.test(f.name)) throw Error("Choose PDF or TXT");
+  if (f.size > 5000000) throw Error("Choose a file below 5 MB.");
+  let text = "";
+  if (f.name.toLowerCase().endsWith(".pdf")) {
+    const pdf = await import("/pdf.mjs");
+    pdf.GlobalWorkerOptions.workerSrc = "/pdf.worker.mjs";
+    const doc = await pdf.getDocument({
+      data: await f.arrayBuffer(),
+      isEvalSupported: false,
+    }).promise;
+    for (let n = 1; n <= Math.min(10, doc.numPages); n++)
+      text +=
+        (await (await doc.getPage(n)).getTextContent()).items
+          .map((i) => i.str)
+          .join(" ") + "\n";
+    await doc.destroy();
+  } else text = await f.text();
+  if (!text.trim())
+    throw Error("No selectable text. Paste your résumé instead.");
+  if (text.length > 80000) throw Error("Use at most 80,000 characters.");
+  return text;
+}
+function detail(j, packet) {
+  return `<article><small>${esc(j.company)} · ${esc(j.location)}</small><h2>${esc(j.title)}</h2><p>${esc(packet.name)} · ${esc(packet.email)}</p>
+ ${packet.questions.map((q, i) => `<b>${esc(q)}</b><p class="answer">${esc(packet.answers[i])}</p>`).join("")}
+ <details><summary>View submitted résumé text</summary><p class="answer">${esc(packet.resume)}</p></details></article>`;
+}
+function application(j) {
+  tab = "Apply";
+  $("#tabs")
+    .querySelectorAll(".active")
+    .forEach((b) => b.classList.remove("active"));
+  main.innerHTML = `<div class="row">${btn("tab", "← All jobs", "Jobs")}<small>LOCAL APPLICATION · DEMO</small></div>
+ <div class="layout"><aside><article><small>${esc(j.company)}</small><h2>${esc(j.title)}</h2><p>${esc(j.location)} · ${esc(j.pay)}</p><p>${esc(j.description)}</p><b>Required skills</b><p>${esc(j.skills)}</p></article></aside>
+ <form id="apply"><article><small>01 · CONTACT</small><h2>Candidate details</h2><p>Use sample details. All submissions are visible to anyone using this local app.</p>
+ <label>Full name<input name="name" required maxlength="60"></label><label>Email<input name="email" type="email" required maxlength="150"></label></article>
+ <article><small>02 · RÉSUMÉ</small><h2>Choose a résumé for this role</h2><p>PDF or TXT, up to 5 MB. Check the extracted text below or paste a different version. Only this text is submitted.</p>
+ <input type="file" aria-label="Choose résumé" accept=".pdf,.txt" id="upload"><label>Résumé text<textarea required name="resume" maxlength="80000">${esc(resume)}</textarea></label></article>
+ <article><small>03 · SCREENING</small><h2>Questions from ${esc(j.company)}</h2><p>${j.custom ? "Set by the local recruiter" : "Sample questions written for this demo"}</p>
+ ${j.questions.map((q, i) => `<label>${i + 1}. ${esc(q)}<textarea name="answer" required maxlength="2000"></textarea></label>`).join("")}
+ <button class="primary">Review application →</button></article></form></div>`;
+  window.scrollTo(0, 0);
+  const form = $("#apply"),
+    input = $("#upload"),
+    area = form.elements.resume;
+  input.onchange = async () => {
+    const f = input.files[0];
+    if (!f) return;
+    area.value = "";
+    input.disabled = true;
+    area.readOnly = true;
+    form.querySelector("button").disabled = true;
+    try {
+      area.value = await readResume(f);
+    } catch (e) {
+      alert(e.message);
+      input.value = "";
+    } finally {
+      input.disabled = false;
+      area.readOnly = false;
+      form.querySelector("button").disabled = false;
+    }
+  };
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const fields = new FormData(form);
+    const packet = {
+      name: fields.get("name").trim(),
+      email: fields.get("email").trim(),
+      resume: area.value.trim(),
+      questions: j.questions,
+      answers: fields.getAll("answer").map((s) => s.trim()),
+    };
+    if (!packet.name || !packet.resume || packet.answers.some((x) => !x))
+      return alert("Complete all required fields.");
+    modal.innerHTML =
+      "<h2>Review application</h2>" +
+      detail(j, packet) +
+      '<p>Saved in this local demo only. Nothing is sent to the employer.</p><div class="row">' +
+      btn("close", "Edit answers") +
+      '<button class="primary" id="submitLocal">Submit locally</button></div>';
+    modal.showModal();
+    $("#submitLocal").onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        state = await api({ action: "apply", id: j.id, ...packet });
+        modal.close();
+        tab = "Applications";
+        render();
+        window.scrollTo(0, 0);
+      } catch (err) {
+        alert(err.message);
+        e.target.disabled = false;
+      }
+    };
+  };
+}

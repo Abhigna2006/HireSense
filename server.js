@@ -84,9 +84,75 @@ if (!all("SELECT id FROM jobs").length)
     ],
   ])
     add(...row);
+const prompts = {
+  "Pine Labs Studio": [
+    "How would you prevent two customers booking the same seat?",
+    "Describe a React feature you connected to a REST API.",
+  ],
+  "Kite Analytics": [
+    "How would you prevent data leakage when training a model?",
+    "Which metric would you use for a rare positive class, and why?",
+  ],
+  "Coral Works": [
+    "How would you make a modal keyboard accessible?",
+    "Describe how you tested a responsive layout.",
+  ],
+  "Loop Systems": [
+    "How would you handle retries for a payment endpoint?",
+    "Describe an integration test you would write for a SQL transaction.",
+  ],
+  "Cedar Metrics": [
+    "How would you check a sudden drop in weekly sales?",
+    "Which SQL functions would you use to compare consecutive weeks?",
+  ],
+  "Orbit Research": [
+    "How would you evaluate an NLP model on unseen examples?",
+    "Describe how you would monitor a prediction API.",
+  ],
+  "Nova Tools": [
+    "How would you validate a payment request in Spring Boot?",
+    "Describe how you would test a Java service without a real bank.",
+  ],
+  "Fern Cloud": [
+    "How would you diagnose a container that exits on startup?",
+    "What checks would you automate before deployment?",
+  ],
+};
+for (const [table, column] of [
+  ["jobs", "questions"],
+  ["applications", "submission"],
+]) {
+  if (!all("PRAGMA table_info(" + table + ")").some((x) => x.name === column))
+    db.exec("ALTER TABLE " + table + " ADD COLUMN " + column + " TEXT");
+}
+function withQuestions(j) {
+  const custom = j.questions ? JSON.parse(j.questions) : [];
+  return {
+    ...j,
+    custom: !!custom.length,
+    questions: custom.length
+      ? custom
+      : [
+          "Why are you interested in the " +
+            j.title +
+            " role at " +
+            j.company +
+            "?",
+          ...(prompts[j.company] || [
+            "Describe a project that used " + j.skills + ".",
+          ]),
+          "When could you start, and does the " +
+            j.location +
+            " arrangement work for you?",
+        ],
+  };
+}
+
 const snapshot = () => ({
-  jobs: all("SELECT * FROM jobs ORDER BY id DESC"),
-  apps: all("SELECT * FROM applications ORDER BY id DESC"),
+  jobs: all("SELECT * FROM jobs ORDER BY id DESC").map(withQuestions),
+  apps: all(
+    "SELECT id,job,name,status,interview,note,submission IS NOT NULL AS complete FROM applications ORDER BY id DESC",
+  ),
 });
 function check(x, m) {
   if (!x) throw Error(m);
@@ -139,7 +205,7 @@ createServer(async (req, res) => {
     req.setEncoding("utf8");
     for await (const part of req) {
       raw += part;
-      check(raw.length < 100000, "File too long");
+      check(raw.length < 250000, "File too long");
     }
     const b = JSON.parse(raw);
     function field(k, max = 100) {
@@ -154,7 +220,15 @@ createServer(async (req, res) => {
     if (b.action === "post") {
       const skills = field("skills", 300);
       check(/[a-z]/i.test(skills), "Enter comma-separated skills");
-      add(
+      const qs = field("questions", 1800)
+        .split(/\r?\n/)
+        .map((q) => q.trim())
+        .filter(Boolean);
+      check(
+        qs.length >= 1 && qs.length <= 8 && qs.every((q) => q.length <= 200),
+        "Enter 1–8 questions, up to 200 characters each",
+      );
+      const created = add(
         field("title"),
         field("company"),
         field("location"),
@@ -162,15 +236,46 @@ createServer(async (req, res) => {
         skills,
         field("description", 600),
       );
+      run(
+        "UPDATE jobs SET questions=? WHERE id=?",
+        JSON.stringify(qs),
+        created.lastInsertRowid,
+      );
+    } else if (b.action === "view") {
+      const row = db
+        .prepare("SELECT submission FROM applications WHERE id=?")
+        .get(b.id);
+      check(row?.submission, "No submission saved for this older application");
+      return send(JSON.parse(row.submission));
     } else if (b.action === "apply") {
       check(
         Number.isInteger(b.id) && snapshot().jobs.some((j) => j.id === b.id),
         "Invalid role",
       );
+      const j = snapshot().jobs.find((j) => j.id === b.id);
+      const email = field("email", 150),
+        name = field("name", 60);
+      check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid email");
+      check(
+        Array.isArray(b.answers) &&
+          b.answers.length === j.questions.length &&
+          b.answers.every(
+            (v) => typeof v === "string" && v.trim() && v.length <= 2000,
+          ),
+        "Answer every question",
+      );
+      const packet = {
+        name,
+        email,
+        resume: field("resume", 80000),
+        questions: j.questions,
+        answers: b.answers,
+      };
       run(
-        "INSERT INTO applications(job,name) VALUES(?,?)",
+        "INSERT INTO applications(job,name,submission) VALUES(?,?,?)",
         b.id,
-        field("name", 60),
+        name,
+        JSON.stringify(packet),
       );
     } else {
       const a = snapshot().apps.find((a) => a.id === b.id);
